@@ -8,8 +8,9 @@ from hailo_sdk_client import ClientRunner, InferenceContext
 
 BASE = Path(__file__).resolve().parent
 PROBES, OUTPUTS = BASE / "probes", BASE / "outputs"
-MODEL = "triangular_grouped32_embedding_v512_d768_radix"
+MODEL = "binary_hamming_embedding_v512_d768"
 V, D, TOKENS, SEED = 512, 768, 4, 42
+BITS = (V - 1).bit_length()
 GROUPS = 32
 PRECISION = "a16_w16"
 
