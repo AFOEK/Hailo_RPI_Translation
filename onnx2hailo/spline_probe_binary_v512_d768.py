@@ -1,17 +1,16 @@
+import argparse
 import json
 from pathlib import Path
 import numpy as np
 import onnx
 import onnxruntime as ort
 from onnx import TensorProto as T, helper as h, numpy_helper as nh
-from hailo_sdk_client import ClientRunner, InferenceContext
 
 BASE = Path(__file__).resolve().parent
 PROBES, OUTPUTS = BASE / "probes", BASE / "outputs"
 MODEL = "binary_hamming_embedding_v512_d768"
 V, D, TOKENS, SEED = 512, 768, 4, 42
 BITS = (V - 1).bit_length()
-GROUPS = 32
 PRECISION = "a16_w16"
 
 def reference_table():
@@ -20,9 +19,9 @@ def reference_table():
 def make_onnx(path):
     e = reference_table()
     ids = np.arange(V, dtype=np.int32)
-    binary = ((ids[:, None] >> np.arange(BITS)) & 1).astype(np.float32)
+    binary = pack_ids(ids).reshape(V, BITS)
 
-    # Conv1: Binary Hamming equality selector
+    # Conv1 computes 1 minus the Hamming distance, so ReLU selects the matching ID.
     w1 = (2.0 * binary - 1.0).reshape(V, BITS, 1, 1)
     b1 = 1.0 - binary.sum(axis=1)
 
@@ -57,6 +56,13 @@ def pack_ids(token_ids):
     return bits.astype(np.float32).reshape(-1, 1, TOKENS, BITS)
 
 def validate_onnx(path):
+    graph = onnx.load(str(path)).graph
+    operators = [node.op_type for node in graph.node]
+    input_shape = [dim.dim_value for dim in graph.input[0].type.tensor_type.shape.dim]
+    print(f"[GRAPH] {graph.name}, NCHW input={input_shape}, operators={operators}", flush=True)
+    if (graph.name, input_shape, operators) != (MODEL, [1, BITS, 1, TOKENS], ["Conv", "Relu", "Conv"]):
+        raise ValueError(f"Unexpected ONNX graph for the binary Hamming probe: {path}")
+
     session = ort.InferenceSession(str(path), providers=["CPUExecutionProvider"])
     e = reference_table()
     errors = []
@@ -72,35 +78,34 @@ def validate_onnx(path):
         raise RuntimeError(f"ONNX localized lookup error {max_error} exceeds 1e-6")
 
 def parse_onnx(onnx_path, har_path):
+    from hailo_sdk_client import ClientRunner
+
     runner = ClientRunner(hw_arch="hailo10h")
     runner.translate_onnx_model(str(onnx_path), MODEL)
     runner.save_har(str(har_path))
     print(f"[PARSE] {har_path}", flush=True)
 
 def optimize_har(input_har, optimized_har):
-    runner = ClientRunner(har=str(input_har))
-    runner.load_model_script("model_optimization_flavor(optimization_level=0, compression_level=0)\n"
-                             "quantization_param({conv*}, precision_mode=a16_w16)")
-    # Exactly 64 samples x 4 tokens; every ID 0..255 appears exactly once.
-    # calib = np.random.default_rng(SEED).permutation(V).astype(np.float32).reshape(V//TOKENS, 1, TOKENS, 1)
-    # rng = np.random.default_rng(SEED)
-    # ids = np.arange(V, dtype=np.float32)
-    # rng.shuffle(ids)
-    # calib = ids.reshape(V // TOKENS, 1, TOKENS, 1)
-    rng = np.random.default_rng(SEED)
-    # Cover every possible low-byte value once.
-    low = rng.permutation(256).astype(np.int32)
-    # Half of calibration tokens have high byte = 1.
-    calib_ids = low.copy()
-    calib_ids[:128] += 256
-    rng.shuffle(calib_ids)
+    from hailo_sdk_client import ClientRunner
+
+    # Each selector reaches its positive peak only for its own token.
+    calib_ids = np.random.default_rng(SEED).permutation(V)
     calib = pack_ids(calib_ids)
-    print(f"[OPTIMIZE] Calibration={calib.shape}, unique IDs={len(np.unique(calib))}, precision={PRECISION}", flush=True)
+    runner = ClientRunner(har=str(input_har))
+    runner.load_model_script(
+        "model_optimization_flavor(optimization_level=0, compression_level=0)\n"
+        f"model_optimization_config(calibration, calibset_size={calib.shape[0]})\n"
+        f"quantization_param({{conv*}}, precision_mode={PRECISION})"
+    )
+    print(f"[OPTIMIZE] Calibration={calib.shape}, unique IDs={np.unique(calib_ids).size}, "
+          f"precision={PRECISION}", flush=True)
     runner.optimize(calib)
     runner.save_har(str(optimized_har))
     print(f"[OPTIMIZE] {optimized_har}", flush=True)
 
 def compile_har(optimized_har, hef_path):
+    from hailo_sdk_client import ClientRunner
+
     runner = ClientRunner(har=str(optimized_har))
     hef_path.write_bytes(runner.compile())
     print(f"[COMPILE] {hef_path} ({hef_path.stat().st_size:,} bytes)", flush=True)
@@ -114,6 +119,8 @@ def to_token_rows(output):
     raise ValueError(f"Unexpected emulator shape: {y.shape}")
 
 def evaluate(optimized_har, metrics_path):
+    from hailo_sdk_client import ClientRunner, InferenceContext
+
     runner = ClientRunner(har=str(optimized_har))
     rows = []
     with runner.infer_context(InferenceContext.SDK_QUANTIZED) as ctx:
@@ -152,17 +159,27 @@ def evaluate(optimized_har, metrics_path):
     print(f"[EMULATOR] {metrics_path}", flush=True)
 
 def main():
+    parser = argparse.ArgumentParser(description="Test the binary Hamming embedding lookup on Hailo-10H.")
+    parser.add_argument("--onnx-only", action="store_true", help="Generate and validate ONNX without the Hailo SDK.")
+    args = parser.parse_args()
+
+    print(f"[SCRIPT] {Path(__file__).resolve()}", flush=True)
+    print(f"[CONFIG] {MODEL}, V={V}, D={D}, BITS={BITS}, TOKENS={TOKENS}", flush=True)
     PROBES.mkdir(parents=True, exist_ok=True)
-    OUTPUTS.mkdir(parents=True, exist_ok=True)
     onnx_path = PROBES / f"{MODEL}.onnx"
+    total_steps = 2 if args.onnx_only else 6
+    print(f"\n[1/{total_steps}] Generate binary Hamming ONNX", flush=True)
+    make_onnx(onnx_path)
+    print(f"\n[2/{total_steps}] Validate ONNX against all {V} embeddings", flush=True)
+    validate_onnx(onnx_path)
+    if args.onnx_only:
+        return
+
+    OUTPUTS.mkdir(parents=True, exist_ok=True)
     raw_har = OUTPUTS / f"{MODEL}.har"
     optimized_har = OUTPUTS / f"{MODEL}_{PRECISION}_optimized.har"
     hef_path = OUTPUTS / f"{MODEL}_{PRECISION}.hef"
     metrics_path = OUTPUTS / f"{MODEL}_{PRECISION}_metrics.json"
-    print("\n[1/6] Generate binary Hamming ONNX", flush=True)
-    make_onnx(onnx_path)
-    print(f"\n[2/6] Validate ONNX against all {V} embeddings", flush=True)
-    validate_onnx(onnx_path)
     print("\n[3/6] Parse ONNX to HAR", flush=True)
     parse_onnx(onnx_path, raw_har)
     print("\n[4/6] Optimize and quantize (A16W16)", flush=True)

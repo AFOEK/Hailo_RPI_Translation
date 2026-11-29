@@ -1,5 +1,3 @@
-"""Export and run a fixed-length Arctic Embed M v2.0 ONNX pipeline."""
-
 import argparse
 import json
 from pathlib import Path
